@@ -1,3 +1,4 @@
+import torch
 from ultralytics import YOLO
 import numpy as np
 import cv2
@@ -6,23 +7,35 @@ from scipy import odr
 _SEGMENTATION_MODELS = {}
 
 
-def get_segmentation_model(model_path='best.pt'):
-    if model_path not in _SEGMENTATION_MODELS:
-        _SEGMENTATION_MODELS[model_path] = YOLO(model_path)
-    return _SEGMENTATION_MODELS[model_path]
+def _resolve_device_str(device=None):
+    if device is None or str(device).lower() == 'auto':
+        return 'cuda:0' if torch.cuda.is_available() else 'cpu'
+    return str(device)
 
 
-def segment_gauge_needle(image, model_path='best.pt'):
+def get_segmentation_model(model_path='best.pt', device=None):
+    device_str = _resolve_device_str(device)
+    cache_key = (model_path, device_str)
+    if cache_key not in _SEGMENTATION_MODELS:
+        model = YOLO(model_path)
+        model.to(device_str)
+        _SEGMENTATION_MODELS[cache_key] = model
+    return _SEGMENTATION_MODELS[cache_key]
+
+
+def segment_gauge_needle(image, model_path='best.pt', device=None):
     """
     uses fine-tuned yolo v8 to get mask of segmentation
     :param img: numpy image
     :param model_path: path to yolov8 detection model
+    :param device: torch device string (e.g. 'cuda:0', 'cpu', or 'auto')
     :return: segmentation of needle
     """
-    model = get_segmentation_model(model_path)
+    device_str = _resolve_device_str(device)
+    model = get_segmentation_model(model_path, device=device_str)
 
     results = model.predict(
-        image)  # run inference, detects gauge face and needle
+        image, device=device_str, verbose=False)  # run inference, detects gauge face and needle
 
     # get list of detected boxes, already sorted by confidence
     try:

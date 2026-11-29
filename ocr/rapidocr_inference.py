@@ -11,17 +11,45 @@ if parent_dir not in sys.path:
 from ocr.ocr_reading import OCRReading, UNIT_LIST
 
 _RAPIDOCR_ENGINE = None
+_RAPIDOCR_DEVICE = "cpu"
 
 
-def get_rapidocr_engine():
+def _ort_has_cuda():
+    try:
+        import onnxruntime as ort
+        return 'CUDAExecutionProvider' in ort.get_available_providers()
+    except Exception:
+        return False
+
+
+def get_rapidocr_engine(use_cuda=None):
     """
     Returns a cached RapidOCR singleton instance.
+    If use_cuda is True or None (auto), uses CUDAExecutionProvider when available,
+    falling back cleanly to CPU otherwise.
     """
-    global _RAPIDOCR_ENGINE
+    global _RAPIDOCR_ENGINE, _RAPIDOCR_DEVICE
     if _RAPIDOCR_ENGINE is None:
         from rapidocr_onnxruntime import RapidOCR
+        want_cuda = _ort_has_cuda() if use_cuda is None else (bool(use_cuda) and _ort_has_cuda())
+        if want_cuda:
+            try:
+                _RAPIDOCR_ENGINE = RapidOCR(
+                    det_use_cuda=True,
+                    cls_use_cuda=True,
+                    rec_use_cuda=True,
+                )
+                _RAPIDOCR_DEVICE = "cuda"
+                return _RAPIDOCR_ENGINE
+            except Exception as e:
+                print(f"RapidOCR CUDA init failed ({e}), falling back to CPU.")
         _RAPIDOCR_ENGINE = RapidOCR()
+        _RAPIDOCR_DEVICE = "cpu"
     return _RAPIDOCR_ENGINE
+
+
+def get_rapidocr_device():
+    return _RAPIDOCR_DEVICE
 
 
 def ocr_rapidocr(img,

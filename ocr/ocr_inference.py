@@ -12,7 +12,10 @@ if parent_dir not in sys.path:
 
 # pylint: disable=wrong-import-position
 from ocr.ocr_reading import OCRReading
-from ocr.easyocr_inference import ocr_easyocr
+try:
+    from ocr.easyocr_inference import ocr_easyocr
+except (ImportError, ModuleNotFoundError):
+    ocr_easyocr = None
 from ocr.rapidocr_inference import ocr_rapidocr
 from geometry.warp_ellipse import warp_ellipse_to_circle, map_point_original_image,\
       map_point_transformed_image
@@ -96,7 +99,8 @@ def ocr_warp(image, zero_point, ellipse_params, plotter, debug, multiple_rot,
     warp_image, transformation_matrix = warp_ellipse_to_circle(
         image, ellipse_center, [ap, bp], phi)
 
-    plotter.plot_any_image(warp_image, "warped")
+    if debug and plotter is not None:
+        plotter.plot_any_image(warp_image, "warped")
 
     # move ellipse center and zero point to warped image
     warped_ellipse_center = map_point_transformed_image(
@@ -115,14 +119,22 @@ def ocr_warp(image, zero_point, ellipse_params, plotter, debug, multiple_rot,
         # Fallback to unrotated warped image if rotation yielded fewer than 2 numbers
         nums_detected = sum(1 for r in ocr_readings if r.is_number())
         if nums_detected < 2:
-            unrot_readings, unrot_visualization = ocr(warp_image, visualize=True, ocr_model=ocr_model)
+            if debug:
+                unrot_readings, unrot_visualization = ocr(warp_image, visualize=True, ocr_model=ocr_model)
+            else:
+                unrot_readings = ocr(warp_image, visualize=False, ocr_model=ocr_model)
+                unrot_visualization = None
             unrot_nums = sum(1 for r in unrot_readings if r.is_number())
             if unrot_nums > nums_detected:
                 ocr_readings = unrot_readings
                 ocr_visualization = unrot_visualization
                 rot_angle = 0
     else:
-        ocr_readings, ocr_visualization = ocr(warp_image, visualize=True, ocr_model=ocr_model)
+        if debug:
+            ocr_readings, ocr_visualization = ocr(warp_image, visualize=True, ocr_model=ocr_model)
+        else:
+            ocr_readings = ocr(warp_image, visualize=False, ocr_model=ocr_model)
+            ocr_visualization = None
 
     # remap the ocr readings from warped image to original image
     for ocr_reading in ocr_readings:
@@ -213,7 +225,7 @@ def ocr_single_rotation(img, zero_point, ellipse_center, plotter, debug, ocr_mod
     center_x = ellipse_center[0]
     center_y = ellipse_center[1]
 
-    if debug:
+    if debug and plotter is not None:
         plotter.plot_point_img(
             img, np.array([[zero_x, zero_y], [center_x, center_y]]),
             "non_rotated_zero_point")
@@ -226,12 +238,16 @@ def ocr_single_rotation(img, zero_point, ellipse_center, plotter, debug, ocr_mod
     rot_zero_x, rot_zero_y = rotate_point_around_center(
         zero_x, zero_y, center_x, center_y, -rot_angle)
 
-    if debug:
+    if debug and plotter is not None:
         plotter.plot_point_img(
             rot_img, np.array([[rot_zero_x, rot_zero_y],
                                [center_x, center_y]]), "rotated_zero_point")
 
-    ocr_readings, ocr_visualization = ocr(rot_img, visualize=True, ocr_model=ocr_model)
+    if debug:
+        ocr_readings, ocr_visualization = ocr(rot_img, visualize=True, ocr_model=ocr_model)
+    else:
+        ocr_readings = ocr(rot_img, visualize=False, ocr_model=ocr_model)
+        ocr_visualization = None
 
     # rotate the ocr reading polygons back to the unrotated image. Rotate each point individually
     for ocr_reading in ocr_readings:

@@ -7,17 +7,19 @@ import json
 import cv2
 import numpy as np
 from PIL import Image
+import torch
 
 from plots import RUN_PATH, Plotter
-from gauge_detection.detection_inference import detection_gauge_face
-from ocr.ocr_inference import ocr, ocr_rotations, ocr_single_rotation, ocr_warp
-from key_point_detection.key_point_inference import KeyPointInference, detect_key_points
+from gauge_detection.detection_inference import detection_gauge_face, get_detection_model
+from ocr.ocr_inference import ocr, ocr_rotations, ocr_single_rotation, ocr_warp, get_mmocr_inferencer
+from ocr.rapidocr_inference import get_rapidocr_engine, get_rapidocr_device
+from key_point_detection.key_point_inference import KeyPointInference, get_key_point_inferencer, detect_key_points
 from geometry.ellipse import fit_ellipse, cart_to_pol, get_line_ellipse_point, \
     get_point_from_angle, get_polar_angle, get_theta_middle, get_ellipse_error
 from angle_reading_fit.angle_converter import AngleConverter
 from angle_reading_fit.line_fit import line_fit, line_fit_ransac
 from segmentation.segmenation_inference import get_start_end_line, segment_gauge_needle, \
-    get_fitted_line, cut_off_line
+    get_segmentation_model, get_fitted_line, cut_off_line
 # pylint: disable=no-name-in-module
 # pylint: disable=no-member
 from evaluation import constants
@@ -105,9 +107,119 @@ def rescale_ellipse_resize(ellipse_params, original_resolution,
     return x0_new, y0_new, ap_x_new, bp_x_new, phi
 
 
+def resolve_device(device='auto'):
+    if device is None or str(device).lower() == 'auto':
+        return 'cuda:0' if torch.cuda.is_available() else 'cpu'
+    device_str = str(device)
+    if device_str.startswith('cuda') and not torch.cuda.is_available():
+        logging.warning("CUDA solicitado (%s) pero no disponible; usando CPU.", device_str)
+        return 'cpu'
+    return device_str
+
+
+class GaugeReaderPipeline:
+    """Pipeline persistente que precarga todos los modelos en GPU y queda listo para inferencia."""
+
+    def __init__(self,
+                 detection_model_path,
+                 key_point_model_path,
+                 segmentation_model_path,
+                 ocr_model='rapidocr',
+                 ocr_threshold=None,
+                 device='auto',
+                 warmup=True):
+        self.detection_model_path = detection_model_path
+        self.key_point_model_path = key_point_model_path
+        self.segmentation_model_path = segmentation_model_path
+        self.ocr_model = ocr_model
+        self.ocr_threshold = ocr_threshold
+        self.device = resolve_device(device)
+
+        t0 = time.time()
+        self.detection_model = get_detection_model(self.detection_model_path, device=self.device)
+        self.key_point_inferencer = get_key_point_inferencer(self.key_point_model_path, device=self.device)
+        self.segmentation_model = get_segmentation_model(self.segmentation_model_path, device=self.device)
+
+        ocr_lower = str(self.ocr_model).lower()
+        ocr_dev = "cpu"
+        if ocr_lower in ['rapidocr', 'rapid_ocr', 'rapid']:
+            use_cuda_ocr = self.device.startswith('cuda')
+            self.ocr_engine = get_rapidocr_engine(use_cuda=use_cuda_ocr)
+            ocr_dev = get_rapidocr_device()
+        elif ocr_lower in ['mmocr']:
+            self.ocr_engine = get_mmocr_inferencer()
+            ocr_dev = self.device
+        else:
+            self.ocr_engine = None
+
+        self.load_time_sec = time.time() - t0
+        self.device_info = {
+            "detection": self.device,
+            "keypoints": str(self.key_point_inferencer.device),
+            "segmentation": self.device,
+            "ocr": f"{self.ocr_model} ({ocr_dev})",
+        }
+
+        self.warmup_time_sec = 0.0
+        if warmup:
+            self._warmup()
+
+    def _warmup(self):
+        t0 = time.time()
+        dummy = np.zeros((RESOLUTION[1], RESOLUTION[0], 3), dtype=np.uint8)
+        try:
+            self.detection_model(dummy, device=self.device, verbose=False)
+        except Exception as e:
+            logging.warning("Warmup detection warning: %s", e)
+        try:
+            self.key_point_inferencer.predict_heatmaps(dummy)
+        except Exception as e:
+            logging.warning("Warmup keypoints warning: %s", e)
+        try:
+            self.segmentation_model.predict(dummy, device=self.device, verbose=False)
+        except Exception as e:
+            logging.warning("Warmup segmentation warning: %s", e)
+        try:
+            ocr(dummy, visualize=False, ocr_model=self.ocr_model)
+        except Exception as e:
+            logging.warning("Warmup OCR warning: %s", e)
+        if self.device.startswith('cuda') and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        self.warmup_time_sec = time.time() - t0
+
+    def predict(self,
+                image,
+                image_is_raw=True,
+                debug=False,
+                eval_mode=False,
+                run_path=None,
+                step_callback=None):
+        return process_image(
+            image=image,
+            detection_model_path=self.detection_model_path,
+            key_point_model_path=self.key_point_model_path,
+            segmentation_model_path=self.segmentation_model_path,
+            run_path=run_path,
+            debug=debug,
+            eval_mode=eval_mode,
+            image_is_raw=image_is_raw,
+            ocr_model=self.ocr_model,
+            ocr_threshold=self.ocr_threshold,
+            step_callback=step_callback,
+            device=self.device,
+        )
+
+
 def process_image(image, detection_model_path, key_point_model_path,
                   segmentation_model_path, run_path, debug, eval_mode,
-                  image_is_raw=False, ocr_model='mmocr', ocr_threshold=None):
+                  image_is_raw=False, ocr_model='mmocr', ocr_threshold=None,
+                  step_callback=None, device='auto'):
+
+    resolved_device = resolve_device(device)
+    should_write_disk = bool(run_path is not None and (debug or eval_mode))
+
+    t_pipeline_start = time.perf_counter()
+    timings_ms = {}
 
     result = []
     errors = {}
@@ -120,7 +232,7 @@ def process_image(image, detection_model_path, key_point_model_path,
     else:
         logging.info("Start processing image")
 
-    plotter = Plotter(run_path, image)
+    plotter = Plotter(run_path, image) if should_write_disk else None
 
     if eval_mode:
         result_full[constants.IMG_SIZE_KEY] = {
@@ -128,7 +240,7 @@ def process_image(image, detection_model_path, key_point_model_path,
             'height': image.shape[0]
         }
 
-    if debug:
+    if debug and plotter is not None:
         plotter.save_img()
 
     # ------------------Gauge detection-------------------------
@@ -138,9 +250,10 @@ def process_image(image, detection_model_path, key_point_model_path,
 
     logging.info("Start Gauge Detection")
 
-    box, all_boxes = detection_gauge_face(image, detection_model_path)
+    t0 = time.perf_counter()
+    box, all_boxes = detection_gauge_face(image, detection_model_path, device=resolved_device)
 
-    if debug:
+    if debug and plotter is not None:
         plotter.plot_bounding_box_img(all_boxes)
 
     # crop image to only gauge face
@@ -150,6 +263,7 @@ def process_image(image, detection_model_path, key_point_model_path,
     cropped_resized_img = cv2.resize(cropped_img,
                                      dsize=RESOLUTION,
                                      interpolation=cv2.INTER_CUBIC)
+    timings_ms["det"] = (time.perf_counter() - t0) * 1000.0
 
     if eval_mode:
         result_full[constants.GAUGE_DET_KEY] = {
@@ -159,9 +273,15 @@ def process_image(image, detection_model_path, key_point_model_path,
             'height': box[3].item() - box[1].item(),
         }
 
-    if debug:
+    if debug and plotter is not None:
         plotter.set_image(cropped_resized_img)
         plotter.plot_image('cropped')
+
+    if step_callback is not None:
+        step_callback("detection", {
+            "cropped_resized_img": cropped_resized_img,
+            "box": box,
+        })
 
     logging.info("Finish Gauge Detection")
 
@@ -173,9 +293,14 @@ def process_image(image, detection_model_path, key_point_model_path,
 
     logging.info("Start key point detection")
 
-    key_point_inferencer = KeyPointInference(key_point_model_path)
+    t0 = time.perf_counter()
+    key_point_inferencer = get_key_point_inferencer(key_point_model_path, device=resolved_device)
     heatmaps = key_point_inferencer.predict_heatmaps(cropped_resized_img)
+    timings_ms["kp_nn"] = (time.perf_counter() - t0) * 1000.0
+
+    t0 = time.perf_counter()
     key_point_list = detect_key_points(heatmaps)
+    timings_ms["kp_post"] = (time.perf_counter() - t0) * 1000.0
 
     key_points = key_point_list[1]
     start_point = key_point_list[0]
@@ -203,9 +328,17 @@ def process_image(image, detection_model_path, key_point_model_path,
                 'y': point[1]
             })
 
-    if debug:
+    if debug and plotter is not None:
         plotter.plot_heatmaps(heatmaps)
         plotter.plot_key_points(key_point_list)
+
+    if step_callback is not None:
+        step_callback("keypoints", {
+            "cropped_resized_img": cropped_resized_img,
+            "start_point": start_point,
+            "key_points": key_points,
+            "end_point": end_point,
+        })
 
     logging.info("Finish key point detection")
 
@@ -217,6 +350,7 @@ def process_image(image, detection_model_path, key_point_model_path,
 
     logging.info("Start ellipse fitting")
 
+    t0 = time.perf_counter()
     coeffs = fit_ellipse(key_points[:, 0], key_points[:, 1])
     try:
         ellipse_params = cart_to_pol(coeffs)
@@ -226,13 +360,14 @@ def process_image(image, detection_model_path, key_point_model_path,
         result.append({constants.READING_KEY: constants.FAILED})
         result_full[constants.OCR_NUM_KEY] = constants.FAILED
         result_full[constants.NEEDLE_MASK_KEY] = constants.FAILED
-        write_files(result, result_full, errors, run_path, eval_mode)
+        if should_write_disk:
+            write_files(result, result_full, errors, run_path, eval_mode)
         raise Exception("Ellipse parameters not an ellipse")
 
     ellipse_error = get_ellipse_error(key_points, ellipse_params)
     errors["Ellipse fit error"] = ellipse_error
 
-    if debug:
+    if debug and plotter is not None:
         plotter.plot_ellipse(key_points, ellipse_params, 'key_points')
 
     logging.info("Finish ellipse fitting")
@@ -250,10 +385,21 @@ def process_image(image, detection_model_path, key_point_model_path,
         theta_zero = get_polar_angle(bottom_middle, ellipse_params)
 
     zero_point = get_point_from_angle(theta_zero, ellipse_params)
-    if debug:
+    timings_ms["ellipse"] = (time.perf_counter() - t0) * 1000.0
+    if debug and plotter is not None:
         plotter.plot_zero_point_ellipse(np.array(zero_point),
                                         np.vstack((start_point, end_point)),
                                         ellipse_params)
+
+    if step_callback is not None:
+        step_callback("ellipse", {
+            "ellipse_params": ellipse_params,
+            "ellipse_error": ellipse_error,
+            "zero_point": zero_point,
+            "start_point": start_point,
+            "end_point": end_point,
+            "key_points": key_points,
+        })
 
     # ------------------OCR-------------------------
 
@@ -266,6 +412,7 @@ def process_image(image, detection_model_path, key_point_model_path,
 
     logging.info("Start OCR")
 
+    t0 = time.perf_counter()
     MAX_OCR_DIM = 1024
     h_crop, w_crop = cropped_img.shape[:2]
     max_crop_dim = max(h_crop, w_crop)
@@ -329,7 +476,7 @@ def process_image(image, detection_model_path, key_point_model_path,
         polygon[:, 1] = polygon[:, 1] * RESOLUTION[0] / ocr_input_img.shape[0]
         reading.set_polygon(polygon)
 
-    if debug:
+    if debug and plotter is not None:
         plotter.plot_ocr_visualization(ocr_visualization)
         plotter.plot_ocr(ocr_readings, title='full')
 
@@ -404,9 +551,19 @@ def process_image(image, detection_model_path, key_point_model_path,
             })
         result_full[constants.OCR_NUM_KEY] = ocr_bbox_list
 
-    if debug:
+    if debug and plotter is not None:
         plotter.plot_ocr(number_labels, title='numbers')
         plotter.plot_ocr(unit_readings, title='unit')
+
+    timings_ms["ocr"] = (time.perf_counter() - t0) * 1000.0
+
+    if step_callback is not None:
+        step_callback("ocr", {
+            "ocr_readings": ocr_readings,
+            "number_labels": number_labels,
+            "unit_readings": unit_readings,
+            "unit": unit,
+        })
 
     logging.info("Finish OCR")
 
@@ -418,15 +575,17 @@ def process_image(image, detection_model_path, key_point_model_path,
 
     logging.info("Start segmentation")
 
+    t0 = time.perf_counter()
     try:
         needle_mask_x, needle_mask_y = segment_gauge_needle(
-            cropped_resized_img, segmentation_model_path)
+            cropped_resized_img, segmentation_model_path, device=resolved_device)
     except AttributeError:
         logging.error("Segmentation failed, no needle found")
         errors[constants.SEGMENTATION_FAILED_KEY] = True
         result.append({constants.READING_KEY: constants.FAILED})
         result_full[constants.NEEDLE_MASK_KEY] = constants.FAILED
-        write_files(result, result_full, errors, run_path, eval_mode)
+        if should_write_disk:
+            write_files(result, result_full, errors, run_path, eval_mode)
         raise Exception("Segmentation failed, no needle found")
 
     if eval_mode:
@@ -445,11 +604,22 @@ def process_image(image, detection_model_path, key_point_model_path,
         needle_line_end_y, needle_line_coeffs)
 
     errors["Needle line residual variance"] = needle_error
+    timings_ms["seg"] = (time.perf_counter() - t0) * 1000.0
 
-    if debug:
+    if debug and plotter is not None:
         plotter.plot_segmented_line(needle_mask_x, needle_mask_y,
                                     (needle_line_start_x, needle_line_end_x),
                                     needle_line_coeffs)
+
+    if step_callback is not None:
+        step_callback("segmentation", {
+            "needle_mask_x": needle_mask_x,
+            "needle_mask_y": needle_mask_y,
+            "needle_line_coeffs": needle_line_coeffs,
+            "needle_line_start_x": needle_line_start_x,
+            "needle_line_end_x": needle_line_end_x,
+            "needle_error": needle_error,
+        })
 
     logging.info("Finish segmentation")
 
@@ -461,25 +631,28 @@ def process_image(image, detection_model_path, key_point_model_path,
 
     logging.info("Do projection on ellipse")
 
+    t0 = time.perf_counter()
     if len(number_labels) == 0:
         print("Didn't find any numbers with ocr")
         logging.error("Didn't find any numbers with ocr")
         errors[constants.OCR_NONE_DETECTED_KEY] = True
         result.append({constants.READING_KEY: constants.FAILED})
-        write_files(result, result_full, errors, run_path, eval_mode)
+        if should_write_disk:
+            write_files(result, result_full, errors, run_path, eval_mode)
         raise Exception("OCR failed, no numbers found")
     if len(number_labels) == 1:
         logging.warning("Only found 1 number with ocr")
         errors[constants.OCR_ONLY_ONE_DETECTED_KEY] = True
         result.append({constants.READING_KEY: constants.FAILED})
-        write_files(result, result_full, errors, run_path, eval_mode)
+        if should_write_disk:
+            write_files(result, result_full, errors, run_path, eval_mode)
         raise Exception("OCR failed, only 1 number found")
 
     for number in number_labels:
         theta = get_polar_angle(number.center, ellipse_params)
         number.set_theta(theta)
 
-    if debug:
+    if debug and plotter is not None:
         plotter.plot_project_points_ellipse(number_labels, ellipse_params)
 
     # ------------------Project Needle to ellipse-------------------------
@@ -492,10 +665,11 @@ def process_image(image, detection_model_path, key_point_model_path,
         logging.error("Needle line and ellipse do not intersect!")
         errors[constants.OCR_NONE_DETECTED_KEY] = True
         result.append({constants.READING_KEY: constants.FAILED})
-        write_files(result, result_full, errors, run_path, eval_mode)
+        if should_write_disk:
+            write_files(result, result_full, errors, run_path, eval_mode)
         raise Exception("Needle line and ellipse do not intersect")
 
-    if debug:
+    if debug and plotter is not None:
         plotter.plot_ellipse(point_needle_ellipse.reshape(1, 2),
                              ellipse_params, 'needle_point')
 
@@ -531,13 +705,15 @@ def process_image(image, detection_model_path, key_point_model_path,
     needle_angle_conv = angle_converter.convert_angle(needle_angle)
 
     reading = reading_line(needle_angle_conv)
+    timings_ms["fit"] = (time.perf_counter() - t0) * 1000.0
+    timings_ms["total"] = (time.perf_counter() - t_pipeline_start) * 1000.0
 
     result.append({
         constants.READING_KEY: reading,
         constants.MEASURE_UNIT_KEY: unit
     })
 
-    if debug:
+    if debug and plotter is not None:
         if RANSAC:
             plotter.plot_linear_fit_ransac(angle_number_arr,
                                            (needle_angle_conv, reading),
@@ -551,13 +727,27 @@ def process_image(image, detection_model_path, key_point_model_path,
         plotter.plot_final_reading_ellipse([], point_needle_ellipse,
                                            round(reading, 1), ellipse_params)
 
+    if step_callback is not None:
+        step_callback("final", {
+            "reading": reading,
+            "unit": unit,
+            "point_needle_ellipse": point_needle_ellipse,
+            "needle_angle": needle_angle,
+            "number_labels": number_labels,
+            "ellipse_params": ellipse_params,
+            "inlier_mask": inlier_mask if RANSAC else None,
+            "outlier_mask": outlier_mask if RANSAC else None,
+        })
+
     # ------------------Write result to file-------------------------
-    write_files(result, result_full, errors, run_path, eval_mode)
+    if should_write_disk:
+        write_files(result, result_full, errors, run_path, eval_mode)
 
-    import matplotlib.pyplot as plt
-    plt.close('all')
+    if debug and plotter is not None:
+        import matplotlib.pyplot as plt
+        plt.close('all')
 
-    return {"value": reading, "unit": unit}
+    return {"value": reading, "unit": unit, "timings_ms": timings_ms}
 
 
 def write_files(result, result_full, errors, run_path, eval_mode):

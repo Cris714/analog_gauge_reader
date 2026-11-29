@@ -65,11 +65,19 @@ class EncoderDecoder(nn.Module):
         return x
 
 
-def load_model(model_path):
+def load_model(model_path, device=None):
+    if device is None or str(device).lower() == 'auto':
+        device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+    else:
+        device = torch.device(device)
+
     encoder = Encoder(pretrained=False)
     n_feature_channels = encoder.get_number_output_channels()
     decoder = Decoder(n_feature_channels, N_CHANNELS, INPUT_SIZE, N_HEATMAPS)
 
     model = EncoderDecoder(encoder, decoder)
-    model.load_state_dict(torch.load(model_path))
+    state_dict = torch.load(model_path, map_location=device)
+    model.load_state_dict(state_dict)
+    model.to(device)
+    model.eval()
     return model
