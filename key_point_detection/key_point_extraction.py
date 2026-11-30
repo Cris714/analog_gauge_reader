@@ -1,5 +1,5 @@
+import cv2
 import numpy as np
-from sklearn.cluster import MeanShift, KMeans
 from scipy.spatial.distance import cdist
 
 MEAN_DIST_KEY = "mean distance of predicted and true"
@@ -23,39 +23,52 @@ def full_key_point_extraction(heatmaps, threshold=0.5, bandwidth=20):
 
 
 def extract_start_end_points(heatmap, threshold):
-    # normalize heatmap to range 0, 1
-    heatmap = heatmap / np.max(heatmap)
+    max_val = float(np.max(heatmap))
+    if max_val <= 0.0:
+        return np.empty((0, 2), dtype=np.float64)
 
-    coords = np.argwhere(heatmap > threshold)
-    # swap coordinates
-    coords[:, [1, 0]] = coords[:, [0, 1]]
+    ys, xs = np.nonzero(heatmap > (threshold * max_val))
+    if xs.size == 0:
+        return np.empty((0, 2), dtype=np.float64)
 
-    kmeans = KMeans(n_clusters=1, n_init=3)
-    kmeans.fit(coords)
-
-    cluster_center = kmeans.cluster_centers_
-
-    return cluster_center
+    # KMeans(n_clusters=1) equivale exactamente al centroide (media) de los pixeles activos
+    return np.array([[float(xs.mean()), float(ys.mean())]], dtype=np.float64)
 
 
 def extract_key_points(heatmap, threshold, bandwidth):
+    max_val = float(np.max(heatmap))
+    if max_val <= 0.0:
+        return np.empty((0, 2), dtype=np.float64)
 
-    # normalize heatmap to range 0, 1
-    heatmap = heatmap / np.max(heatmap)
+    mask = (heatmap > (threshold * max_val)).astype(np.uint8)
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(
+        mask, connectivity=8)
 
-    # Get pixel coordinates of pixels with value greater than 0.5
-    coords = np.argwhere(heatmap > threshold)
-    # swap coordinates
-    coords[:, [1, 0]] = coords[:, [0, 1]]
+    if num_labels <= 1:
+        return np.empty((0, 2), dtype=np.float64)
 
-    # Perform mean shift clustering
-    ms = MeanShift(bandwidth=bandwidth, n_jobs=-1)
-    ms.fit(coords)
+    centers = centroids[1:].astype(np.float64)  # formato (x, y)
+    areas = stats[1:, cv2.CC_STAT_AREA].astype(np.float64)
 
-    # Plot results
-    cluster_centers = ms.cluster_centers_
+    # Fusionar componentes fragmentadas dentro de `bandwidth` (equivalente a MeanShift)
+    if bandwidth > 0 and len(centers) > 1:
+        order = np.argsort(-areas)
+        used = np.zeros(len(centers), dtype=bool)
+        merged = []
+        bw_sq = float(bandwidth) ** 2
+        for idx in order:
+            if used[idx]:
+                continue
+            diffs = centers - centers[idx]
+            dist_sq = diffs[:, 0] ** 2 + diffs[:, 1] ** 2
+            group = (~used) & (dist_sq <= bw_sq)
+            used |= group
+            weights = areas[group]
+            merged_center = np.average(centers[group], axis=0, weights=weights)
+            merged.append(merged_center)
+        centers = np.asarray(merged, dtype=np.float64)
 
-    return cluster_centers
+    return centers
 
 
 def key_point_metrics(predicted, ground_truth, threshold=10):
