@@ -12,7 +12,7 @@ import torch
 from plots import RUN_PATH, Plotter
 from gauge_detection.detection_inference import detection_gauge_face, get_detection_model
 from ocr.ocr_inference import ocr, ocr_rotations, ocr_single_rotation, ocr_warp, get_mmocr_inferencer
-from ocr.rapidocr_inference import get_rapidocr_engine, get_rapidocr_device
+from ocr.rapidocr_inference import get_rapidocr_engine, get_rapidocr_device, get_rapidocr_meta
 from key_point_detection.key_point_inference import KeyPointInference, get_key_point_inferencer, detect_key_points
 from geometry.ellipse import fit_ellipse, cart_to_pol, get_line_ellipse_point, \
     get_point_from_angle, get_polar_angle, get_theta_middle, get_ellipse_error
@@ -126,6 +126,9 @@ class GaugeReaderPipeline:
                  segmentation_model_path,
                  ocr_model='rapidocr',
                  ocr_threshold=None,
+                 ocr_text_score=None,
+                 ocr_box_thresh=None,
+                 ocr_allowlist=None,
                  device='auto',
                  warmup=True):
         self.detection_model_path = detection_model_path
@@ -133,6 +136,9 @@ class GaugeReaderPipeline:
         self.segmentation_model_path = segmentation_model_path
         self.ocr_model = ocr_model
         self.ocr_threshold = ocr_threshold
+        self.ocr_text_score = ocr_text_score
+        self.ocr_box_thresh = ocr_box_thresh
+        self.ocr_allowlist = ocr_allowlist
         self.device = resolve_device(device)
 
         t0 = time.time()
@@ -142,10 +148,19 @@ class GaugeReaderPipeline:
 
         ocr_lower = str(self.ocr_model).lower()
         ocr_dev = "cpu"
+        ocr_extra = ""
         if ocr_lower in ['rapidocr', 'rapid_ocr', 'rapid']:
             use_cuda_ocr = self.device.startswith('cuda')
-            self.ocr_engine = get_rapidocr_engine(use_cuda=use_cuda_ocr)
+            self.ocr_engine = get_rapidocr_engine(
+                use_cuda=use_cuda_ocr,
+                text_score=self.ocr_text_score,
+                box_thresh=self.ocr_box_thresh,
+                allowlist=self.ocr_allowlist,
+            )
             ocr_dev = get_rapidocr_device()
+            meta = get_rapidocr_meta()
+            if meta.get("allowlist"):
+                ocr_extra = f", allowlist={meta['allowlist']}"
         elif ocr_lower in ['mmocr']:
             self.ocr_engine = get_mmocr_inferencer()
             ocr_dev = self.device
@@ -157,7 +172,7 @@ class GaugeReaderPipeline:
             "detection": self.device,
             "keypoints": str(self.key_point_inferencer.device),
             "segmentation": self.device,
-            "ocr": f"{self.ocr_model} ({ocr_dev})",
+            "ocr": f"{self.ocr_model} ({ocr_dev}{ocr_extra})",
         }
 
         self.warmup_time_sec = 0.0

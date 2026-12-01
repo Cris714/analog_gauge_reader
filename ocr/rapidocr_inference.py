@@ -12,6 +12,59 @@ from ocr.ocr_reading import OCRReading, UNIT_LIST
 
 _RAPIDOCR_ENGINE = None
 _RAPIDOCR_DEVICE = "cpu"
+_RAPIDOCR_META = {}
+
+
+class _AllowlistCTCDecoderWrapper:
+    """Enmascara logits/probabilidades CTC de RapidOCR para emitir solo simbolos permitidos."""
+
+    def __init__(self, orig_postprocess, allowlist):
+        self._orig = orig_postprocess
+        self.allowlist = str(allowlist)
+        character = getattr(orig_postprocess, "character", None)
+        self._keep_mask = None
+        self.kept_count = 0
+        self.vocab_size = 0
+
+        if character is not None and len(character) > 1:
+            allowed_set = set(self.allowlist)
+            mask = np.zeros(len(character), dtype=bool)
+            mask[0] = True  # Indice 0 es siempre el token 'blank' de CTC
+            for idx in range(1, len(character)):
+                if character[idx] in allowed_set:
+                    mask[idx] = True
+            self._keep_mask = mask
+            self.kept_count = int(mask.sum()) - 1  # sin contar blank
+            self.vocab_size = len(character)
+
+    def __getattr__(self, name):
+        return getattr(self._orig, name)
+
+    def __call__(self, preds, *args, **kwargs):
+        if (self._keep_mask is not None
+                and isinstance(preds, np.ndarray)
+                and preds.ndim == 3
+                and preds.shape[-1] == self.vocab_size):
+            masked = preds.copy()
+            masked[..., ~self._keep_mask] = -1e9
+            return self._orig(masked, *args, **kwargs)
+        return self._orig(preds, *args, **kwargs)
+
+
+def _apply_allowlist(engine, allowlist):
+    """Instala el wrapper de allowlist sobre engine.text_rec.postprocess_op."""
+    if not allowlist:
+        return None
+    text_rec = getattr(engine, "text_rec", None)
+    post_op = getattr(text_rec, "postprocess_op", None) if text_rec is not None else None
+    if post_op is None:
+        return None
+    orig = getattr(post_op, "_orig", post_op)
+    wrapper = _AllowlistCTCDecoderWrapper(orig, allowlist)
+    if wrapper._keep_mask is None:
+        return None
+    text_rec.postprocess_op = wrapper
+    return f"{wrapper.kept_count}/{wrapper.vocab_size}"
 
 
 def _ort_has_cuda():
@@ -22,34 +75,78 @@ def _ort_has_cuda():
         return False
 
 
-def get_rapidocr_engine(use_cuda=None):
+def _create_rapidocr_instance(use_cuda, text_score=None, box_thresh=None):
+    from rapidocr_onnxruntime import RapidOCR
+
+    kwargs = {}
+    if use_cuda:
+        kwargs["det_use_cuda"] = True
+        kwargs["cls_use_cuda"] = True
+        kwargs["rec_use_cuda"] = True
+    if text_score is not None:
+        kwargs["text_score"] = float(text_score)
+    if box_thresh is not None:
+        kwargs["det_box_thresh"] = float(box_thresh)
+
+    try:
+        engine = RapidOCR(**kwargs)
+    except TypeError:
+        # Fallback si la version de rapidocr_onnxruntime usa otros nombres de kwargs
+        base_kwargs = {k: v for k, v in kwargs.items() if k.endswith("_use_cuda")}
+        engine = RapidOCR(**base_kwargs)
+        if text_score is not None and hasattr(engine, "text_score"):
+            engine.text_score = float(text_score)
+        if box_thresh is not None:
+            det_post = getattr(getattr(engine, "text_det", None), "postprocess_op", None)
+            if det_post is not None and hasattr(det_post, "box_thresh"):
+                det_post.box_thresh = float(box_thresh)
+    return engine
+
+
+def get_rapidocr_engine(use_cuda=None,
+                        text_score=None,
+                        box_thresh=None,
+                        allowlist=None,
+                        force_reload=False):
     """
     Returns a cached RapidOCR singleton instance.
     If use_cuda is True or None (auto), uses CUDAExecutionProvider when available,
     falling back cleanly to CPU otherwise.
+    Supports lowering text_score / box_thresh and applying a virtual CTC allowlist.
     """
-    global _RAPIDOCR_ENGINE, _RAPIDOCR_DEVICE
-    if _RAPIDOCR_ENGINE is None:
-        from rapidocr_onnxruntime import RapidOCR
+    global _RAPIDOCR_ENGINE, _RAPIDOCR_DEVICE, _RAPIDOCR_META
+    if _RAPIDOCR_ENGINE is None or force_reload:
         want_cuda = _ort_has_cuda() if use_cuda is None else (bool(use_cuda) and _ort_has_cuda())
+        engine = None
+        device = "cpu"
         if want_cuda:
             try:
-                _RAPIDOCR_ENGINE = RapidOCR(
-                    det_use_cuda=True,
-                    cls_use_cuda=True,
-                    rec_use_cuda=True,
-                )
-                _RAPIDOCR_DEVICE = "cuda"
-                return _RAPIDOCR_ENGINE
+                engine = _create_rapidocr_instance(True, text_score=text_score, box_thresh=box_thresh)
+                device = "cuda"
             except Exception as e:
                 print(f"RapidOCR CUDA init failed ({e}), falling back to CPU.")
-        _RAPIDOCR_ENGINE = RapidOCR()
-        _RAPIDOCR_DEVICE = "cpu"
+        if engine is None:
+            engine = _create_rapidocr_instance(False, text_score=text_score, box_thresh=box_thresh)
+            device = "cpu"
+
+        allowlist_info = _apply_allowlist(engine, allowlist)
+        _RAPIDOCR_ENGINE = engine
+        _RAPIDOCR_DEVICE = device
+        _RAPIDOCR_META = {
+            "device": device,
+            "text_score": text_score,
+            "box_thresh": box_thresh,
+            "allowlist": allowlist_info,
+        }
     return _RAPIDOCR_ENGINE
 
 
 def get_rapidocr_device():
     return _RAPIDOCR_DEVICE
+
+
+def get_rapidocr_meta():
+    return dict(_RAPIDOCR_META)
 
 
 def ocr_rapidocr(img,
