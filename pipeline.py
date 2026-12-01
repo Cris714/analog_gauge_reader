@@ -159,8 +159,15 @@ class GaugeReaderPipeline:
             )
             ocr_dev = get_rapidocr_device()
             meta = get_rapidocr_meta()
+            extras = []
+            if meta.get("text_score") is not None:
+                extras.append(f"text_score={meta['text_score']}")
+            if meta.get("box_thresh") is not None:
+                extras.append(f"box_thresh={meta['box_thresh']}")
             if meta.get("allowlist"):
-                ocr_extra = f", allowlist={meta['allowlist']}"
+                extras.append(f"allowlist={meta['allowlist']}")
+            if extras:
+                ocr_extra = ", " + ", ".join(extras)
         elif ocr_lower in ['mmocr']:
             self.ocr_engine = get_mmocr_inferencer()
             ocr_dev = self.device

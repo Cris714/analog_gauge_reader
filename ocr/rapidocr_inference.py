@@ -87,21 +87,29 @@ def _create_rapidocr_instance(use_cuda, text_score=None, box_thresh=None):
     if text_score is not None:
         kwargs["text_score"] = float(text_score)
     if box_thresh is not None:
-        kwargs["det_box_thresh"] = float(box_thresh)
+        kwargs["box_thresh"] = float(box_thresh)
 
     try:
         engine = RapidOCR(**kwargs)
     except TypeError:
-        # Fallback si la version de rapidocr_onnxruntime usa otros nombres de kwargs
         base_kwargs = {k: v for k, v in kwargs.items() if k.endswith("_use_cuda")}
         engine = RapidOCR(**base_kwargs)
-        if text_score is not None and hasattr(engine, "text_score"):
-            engine.text_score = float(text_score)
-        if box_thresh is not None:
-            det_post = getattr(getattr(engine, "text_det", None), "postprocess_op", None)
-            if det_post is not None and hasattr(det_post, "box_thresh"):
-                det_post.box_thresh = float(box_thresh)
+
+    # Forzar los atributos directamente en la instancia por si **kwargs los ignoro
+    if text_score is not None and hasattr(engine, "text_score"):
+        engine.text_score = float(text_score)
+    if box_thresh is not None:
+        det_post = getattr(getattr(engine, "text_det", None), "postprocess_op", None)
+        if det_post is not None and hasattr(det_post, "box_thresh"):
+            det_post.box_thresh = float(box_thresh)
     return engine
+
+
+def _read_effective_thresholds(engine):
+    eff_text_score = getattr(engine, "text_score", None)
+    det_post = getattr(getattr(engine, "text_det", None), "postprocess_op", None)
+    eff_box_thresh = getattr(det_post, "box_thresh", None) if det_post is not None else None
+    return eff_text_score, eff_box_thresh
 
 
 def get_rapidocr_engine(use_cuda=None,
@@ -131,12 +139,13 @@ def get_rapidocr_engine(use_cuda=None,
             device = "cpu"
 
         allowlist_info = _apply_allowlist(engine, allowlist)
+        eff_text_score, eff_box_thresh = _read_effective_thresholds(engine)
         _RAPIDOCR_ENGINE = engine
         _RAPIDOCR_DEVICE = device
         _RAPIDOCR_META = {
             "device": device,
-            "text_score": text_score,
-            "box_thresh": box_thresh,
+            "text_score": eff_text_score if eff_text_score is not None else text_score,
+            "box_thresh": eff_box_thresh if eff_box_thresh is not None else box_thresh,
             "allowlist": allowlist_info,
         }
     return _RAPIDOCR_ENGINE
@@ -171,7 +180,15 @@ def ocr_rapidocr(img,
     vis_img = img.copy() if visualize else None
 
     try:
-        results, _ = engine(img, use_cls=use_cls)
+        call_kwargs = {"use_cls": use_cls}
+        if _RAPIDOCR_META.get("text_score") is not None:
+            call_kwargs["text_score"] = float(_RAPIDOCR_META["text_score"])
+        if _RAPIDOCR_META.get("box_thresh") is not None:
+            call_kwargs["box_thresh"] = float(_RAPIDOCR_META["box_thresh"])
+        try:
+            results, _ = engine(img, **call_kwargs)
+        except TypeError:
+            results, _ = engine(img, use_cls=use_cls)
     except Exception as e:
         print(f"RapidOCR inference error: {e}")
         results = None
