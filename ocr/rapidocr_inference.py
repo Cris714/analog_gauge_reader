@@ -46,7 +46,8 @@ class _AllowlistCTCDecoderWrapper:
                 and preds.ndim == 3
                 and preds.shape[-1] == self.vocab_size):
             masked = preds.copy()
-            masked[..., ~self._keep_mask] = -1e9
+            fill_val = 0.0 if float(np.min(preds)) >= 0.0 else -1e9
+            masked[..., ~self._keep_mask] = fill_val
             return self._orig(masked, *args, **kwargs)
         return self._orig(preds, *args, **kwargs)
 
